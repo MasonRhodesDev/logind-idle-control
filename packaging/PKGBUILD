@@ -7,8 +7,8 @@
 # to the PKGBUILD, so PR builds never download.
 
 pkgname=logind-idle-control
-pkgver=0.2.4
-pkgrel=2
+pkgver=0.2.5
+pkgrel=1
 pkgdesc="Systemd-logind idle inhibitor control with per-session D-Bus interface and SNI tray"
 arch=('x86_64' 'aarch64')
 url="https://github.com/MasonRhodesDev/logind-idle-control"

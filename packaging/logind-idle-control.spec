@@ -7,7 +7,7 @@
 %bcond_without check
 
 Name:           logind-idle-control
-Version:        0.2.4
+Version:        0.2.5
 Release:        1%{?dist}
 Summary:        Per-session idle inhibitor control for systemd-logind
 License:        MIT
@@ -84,6 +84,11 @@ dbus-run-session -- %{shrink:%{cargo_test -f tray}}
 %{_datadir}/icons/hicolor/scalable/status/caffeine-cup-empty-symbolic.svg
 
 %changelog
+* Mon Dec 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.2.5-1
+- Update the D-Bus library to a version that closes a security hole
+  (RUSTSEC-2026-0724).
+- Remove a library that nothing used. Nothing changes in how the program works.
+
 * Tue Aug 25 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.2.4-1
 - Hold an org.freedesktop.ScreenSaver inhibit alongside the logind one, so
   idle daemons that count only those (hypridle) honour the toggle. Without
