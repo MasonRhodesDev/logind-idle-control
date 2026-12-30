@@ -7,7 +7,7 @@
 %bcond_without check
 
 Name:           logind-idle-control
-Version:        0.2.5
+Version:        0.2.6
 Release:        1%{?dist}
 Summary:        Per-session idle inhibitor control for systemd-logind
 License:        MIT
@@ -84,6 +84,11 @@ dbus-run-session -- %{shrink:%{cargo_test -f tray}}
 %{_datadir}/icons/hicolor/scalable/status/caffeine-cup-empty-symbolic.svg
 
 %changelog
+* Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.2.6-1
+- Update the D-Bus libraries to versions that close two security holes
+  (RUSTSEC-2026-0740 and RUSTSEC-2026-0741). Nothing changes in how the
+  program works.
+
 * Mon Dec 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.2.5-1
 - Update the D-Bus library to a version that closes a security hole
   (RUSTSEC-2026-0724).
