@@ -119,6 +119,8 @@ async fn run_daemon() -> Result<()> {
     let inhibitor_lock = Arc::new(dbus::InhibitorSlot::default());
     let session_info = Arc::new(session.clone());
 
+    dbus::follow_screensaver_provider(Arc::clone(&inhibitor_lock)).await?;
+
     {
         let mut s = state.lock().await;
         *s = State::load()?;

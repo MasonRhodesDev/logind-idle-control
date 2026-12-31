@@ -9,6 +9,7 @@ use zbus::names::OwnedUniqueName;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 use zbus::{interface, proxy, Connection};
 
+const SCREENSAVER_NAME: &str = "org.freedesktop.ScreenSaver";
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An `org.freedesktop.ScreenSaver` inhibit, held on its own connection.
@@ -235,6 +236,36 @@ impl InhibitorSlot {
         self.publish(slot.as_ref());
     }
 
+    async fn converge(&self, bus: &zbus::fdo::DBusProxy<'_>) {
+        let mut slot = self.lock.lock().await;
+        let Some(lock) = slot.as_mut() else {
+            return;
+        };
+        let owner = match bus
+            .get_name_owner(SCREENSAVER_NAME.try_into().unwrap())
+            .await
+        {
+            Ok(owner) => Some(owner),
+            Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
+            Err(e) => {
+                tracing::warn!("Failed to look up the ScreenSaver provider: {e}");
+                return;
+            }
+        };
+        if lock
+            .screensaver
+            .as_ref()
+            .is_some_and(|held| owner.as_ref() != Some(&held.provider))
+        {
+            lock.screensaver = None;
+            self.publish(Some(lock));
+        }
+        if owner.is_some() {
+            lock.cover_screensaver().await;
+        }
+        self.publish(slot.as_ref());
+    }
+
     pub async fn abandon(&self) {
         let mut slot = self.lock.lock().await;
         *slot = None;
@@ -315,6 +346,29 @@ impl ControlService {
         .await
         .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
+}
+
+pub async fn follow_screensaver_provider(slot: Arc<InhibitorSlot>) -> Result<()> {
+    use futures_util::StreamExt;
+
+    let connection = Connection::session()
+        .await
+        .context("Failed to connect to session D-Bus")?;
+    let bus = zbus::fdo::DBusProxy::new(&connection).await?;
+    let mut changes = bus
+        .receive_name_owner_changed_with_args(&[(0, SCREENSAVER_NAME)])
+        .await
+        .context("Failed to watch the ScreenSaver provider")?;
+    slot.converge(&bus).await;
+
+    tokio::spawn(async move {
+        while changes.next().await.is_some() {
+            slot.converge(&bus).await;
+        }
+        tracing::warn!("ScreenSaver provider watch ended");
+    });
+
+    Ok(())
 }
 
 pub async fn serve_control(

@@ -147,7 +147,7 @@ impl StubScreenSaver {
 }
 
 struct Provider {
-    _connection: Connection,
+    connection: Connection,
     ledger: Arc<Mutex<Ledger>>,
 }
 
@@ -311,10 +311,7 @@ impl Rig {
             .build()
             .await
             .expect("stub screensaver");
-        Provider {
-            _connection: connection,
-            ledger,
-        }
+        Provider { connection, ledger }
     }
 
     async fn coverage(&self) -> String {
@@ -331,6 +328,10 @@ impl Rig {
             .expect("Coverage property");
         let value: OwnedVariant = reply.body().deserialize().unwrap();
         value.try_into().expect("Coverage is a string")
+    }
+
+    async fn becomes(&self, expected: &str) {
+        eventually(expected, || async { self.coverage().await == expected }).await;
     }
 
     async fn announced(&self, expected: &str) {
@@ -500,4 +501,87 @@ async fn a_silent_provider_does_not_hang_the_daemon() {
         !rig.owned(&caller).await
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_starts_later_is_picked_up_without_an_extra_state_change() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    let _daemon = rig.daemon().await;
+    rig.cli("enable").await;
+    assert_eq!(rig.coverage().await, "logind-only");
+
+    let provider = rig.provider(Answer::Accept).await;
+
+    rig.becomes("full").await;
+    rig.announced("full").await;
+    assert_eq!(provider.calls(), 1);
+    rig.cli("disable").await;
+    rig.state_changes(&[true, false]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_goes_away_leaves_logind_only_until_another_appears() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    let provider = rig.provider(Answer::Accept).await;
+    let _daemon = rig.daemon().await;
+    rig.cli("enable").await;
+    assert_eq!(rig.coverage().await, "full");
+
+    provider.connection.close().await.expect("provider exit");
+
+    rig.becomes("logind-only").await;
+    rig.announced("logind-only").await;
+    let replacement = rig.provider(Answer::Accept).await;
+    rig.becomes("full").await;
+    assert_eq!(replacement.calls(), 1);
+    rig.cli("disable").await;
+    rig.state_changes(&[true, false]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_handed_to_another_provider_moves_the_inhibit_to_it() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    let first = rig.provider(Answer::Accept).await;
+    let _daemon = rig.daemon().await;
+    rig.cli("enable").await;
+
+    first
+        .connection
+        .release_name(SCREENSAVER)
+        .await
+        .expect("release");
+    let second = rig.provider(Answer::Accept).await;
+
+    eventually("the new provider to be asked", || async {
+        second.calls() == 1
+    })
+    .await;
+    rig.becomes("full").await;
+    let abandoned = first.ledger.lock().unwrap().callers[0].clone();
+    eventually("the old inhibit connection to close", || async {
+        !rig.owned(&abandoned).await
+    })
+    .await;
+    assert_eq!(first.returned(), Vec::<u32>::new());
+    assert_eq!(second.returned(), Vec::<u32>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_keep_awake_picks_up_a_provider_that_starts_later() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    std::fs::write(rig.dir.0.join("run/logind-idle-control.state"), "1").expect("state file");
+    let _daemon = rig.daemon().await;
+    assert_eq!(rig.coverage().await, "logind-only");
+
+    let _provider = rig.provider(Answer::Accept).await;
+
+    rig.becomes("full").await;
 }
