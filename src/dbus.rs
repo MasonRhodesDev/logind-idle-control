@@ -1,10 +1,15 @@
 use crate::session::SessionInfo;
 use crate::State;
 use anyhow::{bail, Context, Result};
+use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use zbus::object_server::SignalEmitter;
+use std::time::Duration;
+use tokio::sync::{watch, Mutex};
+use zbus::names::OwnedUniqueName;
+use zbus::object_server::{InterfaceRef, SignalEmitter};
 use zbus::{interface, proxy, Connection};
+
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An `org.freedesktop.ScreenSaver` inhibit, held on its own connection.
 ///
@@ -20,28 +25,55 @@ use zbus::{interface, proxy, Connection};
 pub struct ScreenSaverInhibit {
     connection: Connection,
     cookie: u32,
+    provider: OwnedUniqueName,
 }
 
 impl ScreenSaverInhibit {
     pub async fn acquire() -> Result<Self> {
-        let connection = Connection::session()
+        let connection = zbus::connection::Builder::session()
+            .method_timeout(PROVIDER_TIMEOUT)
+            .build()
             .await
             .context("Failed to connect to session D-Bus")?;
         let proxy = ScreenSaverProxy::new(&connection)
             .await
             .context("Failed to create ScreenSaver proxy")?;
-        let cookie = proxy
-            .inhibit("logind-idle-control", "User requested idle inhibition")
+        let reply = proxy
+            .inner()
+            .call_method(
+                "Inhibit",
+                &("logind-idle-control", "User requested idle inhibition"),
+            )
             .await
             .context("Failed to inhibit via org.freedesktop.ScreenSaver")?;
+        let provider = reply
+            .header()
+            .sender()
+            .context("ScreenSaver reply has no sender")?
+            .to_owned()
+            .into();
+        let cookie = reply
+            .body()
+            .deserialize()
+            .context("ScreenSaver reply carries no cookie")?;
         tracing::info!("Acquired ScreenSaver inhibit (cookie {cookie})");
-        Ok(Self { connection, cookie })
+        Ok(Self {
+            connection,
+            cookie,
+            provider,
+        })
     }
 
     /// Hand the cookie back. Dropping without this still releases the
     /// count when the connection closes, but only once the bus notices.
     pub async fn release(self) {
-        match ScreenSaverProxy::new(&self.connection).await {
+        let proxy = async {
+            ScreenSaverProxy::builder(&self.connection)
+                .destination(self.provider.as_str())
+                .build()
+                .await
+        };
+        match proxy.await {
             Ok(proxy) => {
                 if let Err(e) = proxy.un_inhibit(self.cookie).await {
                     tracing::warn!("Failed to release ScreenSaver inhibit: {e}");
@@ -60,11 +92,10 @@ impl ScreenSaverInhibit {
     default_path = "/org/freedesktop/ScreenSaver"
 )]
 trait ScreenSaver {
-    fn inhibit(&self, application_name: &str, reason_for_inhibit: &str) -> zbus::Result<u32>;
     fn un_inhibit(&self, cookie: u32) -> zbus::Result<()>;
 }
 
-pub struct InhibitorLock {
+struct InhibitorLock {
     _inhibit: logind_session::Inhibitor,
     /// Best effort: without hypridle (or any ScreenSaver implementation)
     /// on the bus there is nothing to inform, and the logind inhibitor --
@@ -73,7 +104,7 @@ pub struct InhibitorLock {
 }
 
 impl InhibitorLock {
-    pub async fn acquire() -> Result<Self> {
+    async fn acquire() -> Result<Self> {
         let connection = Connection::system()
             .await
             .context("Failed to connect to system D-Bus")?;
@@ -94,21 +125,25 @@ impl InhibitorLock {
 
         tracing::info!("Acquired idle inhibitor lock");
 
-        let screensaver = match ScreenSaverInhibit::acquire().await {
-            Ok(inhibit) => Some(inhibit),
-            Err(e) => {
-                tracing::warn!(
-                    "No ScreenSaver inhibit ({e:#}); idle daemons that only \
-                     count those will not see this inhibitor"
-                );
-                None
-            }
-        };
-
-        Ok(Self {
+        let mut lock = Self {
             _inhibit: inhibit,
-            screensaver,
-        })
+            screensaver: None,
+        };
+        lock.cover_screensaver().await;
+        Ok(lock)
+    }
+
+    async fn cover_screensaver(&mut self) {
+        if self.screensaver.is_some() {
+            return;
+        }
+        match ScreenSaverInhibit::acquire().await {
+            Ok(inhibit) => self.screensaver = Some(inhibit),
+            Err(e) => tracing::warn!(
+                "No ScreenSaver inhibit ({e:#}); idle daemons that only \
+                 count those will not see this inhibitor"
+            ),
+        }
     }
 }
 
@@ -116,7 +151,7 @@ impl InhibitorLock {
     /// Release both halves. The daemon drops the lock rather than calling
     /// this in some paths; the ScreenSaver count still goes away then,
     /// because its connection closes with it.
-    pub async fn release(mut self) {
+    async fn release(mut self) {
         if let Some(screensaver) = self.screensaver.take() {
             screensaver.release().await;
         }
@@ -126,6 +161,98 @@ impl InhibitorLock {
 impl Drop for InhibitorLock {
     fn drop(&mut self) {
         tracing::info!("Released idle inhibitor lock");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    Inactive,
+    LogindOnly,
+    Full,
+}
+
+impl Coverage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::LogindOnly => "logind-only",
+            Self::Full => "full",
+        }
+    }
+
+    fn of(lock: Option<&InhibitorLock>) -> Self {
+        match lock {
+            None => Self::Inactive,
+            Some(InhibitorLock {
+                screensaver: None, ..
+            }) => Self::LogindOnly,
+            Some(_) => Self::Full,
+        }
+    }
+}
+
+impl FromStr for Coverage {
+    type Err = anyhow::Error;
+
+    fn from_str(wire: &str) -> Result<Self> {
+        [Self::Inactive, Self::LogindOnly, Self::Full]
+            .into_iter()
+            .find(|coverage| coverage.as_str() == wire)
+            .with_context(|| format!("Unknown inhibitor coverage {wire:?}"))
+    }
+}
+
+pub struct InhibitorSlot {
+    lock: Mutex<Option<InhibitorLock>>,
+    coverage: watch::Sender<Coverage>,
+}
+
+impl Default for InhibitorSlot {
+    fn default() -> Self {
+        Self {
+            lock: Mutex::new(None),
+            coverage: watch::Sender::new(Coverage::Inactive),
+        }
+    }
+}
+
+impl InhibitorSlot {
+    pub async fn engage(&self) -> Result<()> {
+        let mut slot = self.lock.lock().await;
+        match slot.as_mut() {
+            Some(lock) => lock.cover_screensaver().await,
+            None => *slot = Some(InhibitorLock::acquire().await?),
+        }
+        self.publish(slot.as_ref());
+        Ok(())
+    }
+
+    pub async fn release(&self) {
+        let mut slot = self.lock.lock().await;
+        if let Some(lock) = slot.take() {
+            lock.release().await;
+        }
+        self.publish(slot.as_ref());
+    }
+
+    pub async fn abandon(&self) {
+        let mut slot = self.lock.lock().await;
+        *slot = None;
+        self.publish(slot.as_ref());
+    }
+
+    async fn is_engaged(&self) -> bool {
+        self.lock.lock().await.is_some()
+    }
+
+    fn coverage(&self) -> Coverage {
+        *self.coverage.borrow()
+    }
+
+    fn publish(&self, lock: Option<&InhibitorLock>) {
+        let now = Coverage::of(lock);
+        self.coverage
+            .send_if_modified(|seen| std::mem::replace(seen, now) != now);
     }
 }
 
@@ -145,7 +272,7 @@ trait IdleControl {
 
 struct ControlService {
     state: Arc<Mutex<State>>,
-    inhibitor: Arc<Mutex<Option<InhibitorLock>>>,
+    inhibitor: Arc<InhibitorSlot>,
     session: SessionInfo,
 }
 
@@ -165,7 +292,12 @@ impl ControlService {
 
     #[zbus(property)]
     async fn enabled(&self) -> bool {
-        self.inhibitor.lock().await.is_some()
+        self.inhibitor.is_engaged().await
+    }
+
+    #[zbus(property)]
+    fn coverage(&self) -> String {
+        self.inhibitor.coverage().as_str().to_owned()
     }
 
     #[zbus(signal)]
@@ -188,21 +320,47 @@ impl ControlService {
 pub async fn serve_control(
     session: &SessionInfo,
     state: Arc<Mutex<State>>,
-    inhibitor: Arc<Mutex<Option<InhibitorLock>>>,
+    inhibitor: Arc<InhibitorSlot>,
 ) -> Result<Connection> {
     let object_path = get_object_path_for_session(session);
+    let changes = inhibitor.coverage.subscribe();
     let iface = ControlService {
         state,
         inhibitor,
         session: session.clone(),
     };
 
-    zbus::connection::Builder::session()
+    let connection = zbus::connection::Builder::session()
         .name("com.logind.IdleControl")
         .serve_at(object_path.as_str(), iface)
         .build()
         .await
-        .context("Failed to request D-Bus name com.logind.IdleControl")
+        .context("Failed to request D-Bus name com.logind.IdleControl")?;
+
+    let service = connection
+        .object_server()
+        .interface::<_, ControlService>(object_path.as_str())
+        .await
+        .context("Failed to look up the served control interface")?;
+    tokio::spawn(announce_coverage(service, changes));
+
+    Ok(connection)
+}
+
+async fn announce_coverage(
+    service: InterfaceRef<ControlService>,
+    mut changes: watch::Receiver<Coverage>,
+) {
+    while changes.changed().await.is_ok() {
+        let announced = service
+            .get()
+            .await
+            .coverage_changed(service.signal_emitter())
+            .await;
+        if let Err(e) = announced {
+            tracing::error!("Failed to announce the coverage change: {}", e);
+        }
+    }
 }
 
 pub async fn name_is_owned(connection: &Connection) -> Result<bool> {
@@ -277,7 +435,7 @@ async fn request(command: &str) -> Result<bool> {
 pub async fn handle_signal(
     signal_name: &str,
     state: Arc<Mutex<State>>,
-    inhibitor: Arc<Mutex<Option<InhibitorLock>>>,
+    inhibitor: Arc<InhibitorSlot>,
     session: Arc<SessionInfo>,
 ) -> Result<bool> {
     tracing::info!("Received D-Bus signal: {}", signal_name);
@@ -290,45 +448,30 @@ pub async fn handle_signal(
         "Toggle" => current_state.toggle(),
         _ => {
             drop(current_state);
-            return Ok(inhibitor.lock().await.is_some());
+            return Ok(inhibitor.is_engaged().await);
         }
     };
 
-    let mut lock_guard = inhibitor.lock().await;
     if new_state.is_enabled() {
-        if lock_guard.is_none() {
-            match InhibitorLock::acquire().await {
-                Ok(lock) => {
-                    *lock_guard = Some(lock);
-                }
-                Err(e) => {
-                    tracing::error!("Failed to acquire inhibitor lock: {}", e);
-                    *current_state = State::Disabled;
-                    current_state.save()?;
-                    drop(lock_guard);
-                    drop(current_state);
-                    if let Err(emit_err) = emit_state_changed(&session, false).await {
-                        tracing::error!("Failed to emit StateChanged signal: {}", emit_err);
-                    }
-                    return Err(e).context("Failed to acquire inhibitor lock");
-                }
+        if let Err(e) = inhibitor.engage().await {
+            tracing::error!("Failed to acquire inhibitor lock: {}", e);
+            *current_state = State::Disabled;
+            current_state.save()?;
+            drop(current_state);
+            if let Err(emit_err) = emit_state_changed(&session, false).await {
+                tracing::error!("Failed to emit StateChanged signal: {}", emit_err);
             }
+            return Err(e).context("Failed to acquire inhibitor lock");
         }
         *current_state = State::Enabled;
         current_state.save()?;
     } else {
-        // Hand the ScreenSaver cookie back rather than waiting for the bus
-        // to notice the connection close: a consumer that still counts it
-        // keeps suppressing the idle timers the user just re-enabled.
-        if let Some(lock) = lock_guard.take() {
-            lock.release().await;
-        }
+        inhibitor.release().await;
         *current_state = State::Disabled;
         current_state.save()?;
     }
 
-    let enabled = lock_guard.is_some();
-    drop(lock_guard);
+    let enabled = inhibitor.is_engaged().await;
     drop(current_state);
 
     if let Err(e) = emit_state_changed(&session, enabled).await {

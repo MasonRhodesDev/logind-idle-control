@@ -116,7 +116,7 @@ async fn run_daemon() -> Result<()> {
     );
 
     let state = Arc::new(Mutex::new(State::Disabled));
-    let inhibitor_lock = Arc::new(Mutex::new(None::<dbus::InhibitorLock>));
+    let inhibitor_lock = Arc::new(dbus::InhibitorSlot::default());
     let session_info = Arc::new(session.clone());
 
     {
@@ -128,12 +128,9 @@ async fn run_daemon() -> Result<()> {
             State::state_path()?
         );
 
-        // Acquire inhibitor if state is enabled on startup
         if s.is_enabled() {
-            let mut lock = inhibitor_lock.lock().await;
-            match dbus::InhibitorLock::acquire().await {
-                Ok(inhibitor) => {
-                    *lock = Some(inhibitor);
+            match inhibitor_lock.engage().await {
+                Ok(()) => {
                     s.save()?;
                     info!("Acquired inhibitor lock on startup");
                 }
@@ -281,8 +278,7 @@ async fn run_daemon() -> Result<()> {
     }
     unlock_handle.abort();
 
-    let mut lock = inhibitor_lock.lock().await;
-    *lock = None;
+    inhibitor_lock.abandon().await;
 
     if bus_died {
         anyhow::bail!("D-Bus name lost or bus died");
