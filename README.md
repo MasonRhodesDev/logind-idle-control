@@ -60,6 +60,7 @@ Missing daemon is an error: the CLI and tray call these methods on `com.logind.I
 | Property | Type | Description |
 |----------|------|-------------|
 | `Enabled` | `boolean` | Whether this daemon currently holds the logind idle inhibitor |
+| `Coverage` | `string` | `inactive`, `logind-only` or `full`. `full` means the `org.freedesktop.ScreenSaver` inhibit is held as well as the logind one. Changes are announced with `PropertiesChanged` |
 
 ### State Signals (Emitted by daemon)
 
@@ -177,6 +178,16 @@ fi
 ```
 
 For real-time updates, use the `monitor` command or listen to D-Bus `StateChanged` signals directly.
+
+## Logind-only state
+
+Some idle daemons, such as hypridle, honour only inhibits taken through `org.freedesktop.ScreenSaver`. When the daemon holds the logind inhibitor but no ScreenSaver provider accepted its request, those idle daemons may still act. Keep-awake stays on, and:
+
+- `enable` and `toggle` print a second line that says so.
+- `status` prints `1` as usual and writes the same note to stderr.
+- The tray tooltip reads `Idle inhibitor: ENABLED (logind only)` and its menu shows `Only the logind inhibitor is held`.
+
+The daemon watches the provider while it runs. A provider that starts later is picked up, and if it exits the state returns to logind-only until one is available again. A provider that refuses is asked again when the provider changes or when you run `enable`.
 
 ## State Files (Per-Session)
 
