@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use logind_idle_control::{dbus, get_current_session, Config, State};
+use logind_idle_control::dbus::{self, Coverage};
+use logind_idle_control::{get_current_session, Config, State};
 use std::os::unix::net::UnixDatagram;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,20 +35,29 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Enable => {
-            dbus::enable().await?;
+            let enabled = dbus::enable().await?;
             println!("Idle inhibitor enabled");
+            if let Some(note) = logind_only_note(enabled).await {
+                println!("{note}");
+            }
         }
         Commands::Disable => {
             dbus::disable().await?;
             println!("Idle inhibitor disabled");
         }
         Commands::Toggle => {
-            dbus::toggle().await?;
+            let enabled = dbus::toggle().await?;
             println!("Idle inhibitor toggled");
+            if let Some(note) = logind_only_note(enabled).await {
+                println!("{note}");
+            }
         }
         Commands::Status => {
             let enabled = dbus::query_enabled().await?;
             println!("{}", if enabled { "1" } else { "0" });
+            if let Some(note) = logind_only_note(enabled).await {
+                eprintln!("{note}");
+            }
         }
         Commands::Config => {
             println!("Config TUI coming soon!");
@@ -69,6 +79,20 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn logind_only_note(enabled: bool) -> Option<&'static str> {
+    if !enabled {
+        return None;
+    }
+    match dbus::query_coverage().await {
+        Ok(Coverage::LogindOnly) => Some(Coverage::LOGIND_ONLY_NOTE),
+        Ok(Coverage::Inactive | Coverage::Full) => None,
+        Err(_) => {
+            eprintln!("Could not check the ScreenSaver inhibit. The running daemon may be older than this command.");
+            None
+        }
+    }
 }
 
 fn sd_notify(payload: &str) {
@@ -116,8 +140,10 @@ async fn run_daemon() -> Result<()> {
     );
 
     let state = Arc::new(Mutex::new(State::Disabled));
-    let inhibitor_lock = Arc::new(Mutex::new(None::<dbus::InhibitorLock>));
+    let inhibitor_lock = Arc::new(dbus::InhibitorSlot::default());
     let session_info = Arc::new(session.clone());
+
+    dbus::follow_screensaver_provider(Arc::clone(&inhibitor_lock)).await?;
 
     {
         let mut s = state.lock().await;
@@ -128,12 +154,9 @@ async fn run_daemon() -> Result<()> {
             State::state_path()?
         );
 
-        // Acquire inhibitor if state is enabled on startup
         if s.is_enabled() {
-            let mut lock = inhibitor_lock.lock().await;
-            match dbus::InhibitorLock::acquire().await {
-                Ok(inhibitor) => {
-                    *lock = Some(inhibitor);
+            match inhibitor_lock.engage().await {
+                Ok(()) => {
                     s.save()?;
                     info!("Acquired inhibitor lock on startup");
                 }
@@ -281,8 +304,7 @@ async fn run_daemon() -> Result<()> {
     }
     unlock_handle.abort();
 
-    let mut lock = inhibitor_lock.lock().await;
-    *lock = None;
+    inhibitor_lock.abandon().await;
 
     if bus_died {
         anyhow::bail!("D-Bus name lost or bus died");

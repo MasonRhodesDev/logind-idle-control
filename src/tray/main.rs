@@ -1,18 +1,20 @@
 use anyhow::{Context, Result};
-use futures_util::StreamExt;
+use futures_util::stream::{select_all, StreamExt};
 use ksni::TrayMethods;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use zbus::names::BusName;
-use zbus::{Connection, MatchRule};
+use zbus::{Connection, MatchRule, MessageStream};
 
-use logind_idle_control::{get_current_session, SessionInfo, State};
+use logind_idle_control::dbus::{self, Coverage};
+use logind_idle_control::{get_current_session, SessionInfo};
 
 #[path = "mod.rs"]
 mod tray_impl;
 use tray_impl::IdleControlTray;
 
+const CONTROL_NAME: &str = "com.logind.IdleControl";
 const STATUS_NOTIFIER_WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const WAIT_LOG_INTERVAL: Duration = Duration::from_secs(30);
@@ -29,12 +31,8 @@ async fn main() -> Result<()> {
     let session = get_current_session().await?;
     tracing::info!("Starting tray for session {}", session.id);
 
-    // Load initial state from file
-    let initial_state = State::load()?;
-    tracing::info!("Initial state: {:?}", initial_state);
-
     let tray = IdleControlTray {
-        enabled: initial_state.is_enabled(),
+        coverage: Coverage::Inactive,
         session_id: session.id.clone(),
         icon_invalidated: false,
     };
@@ -43,12 +41,11 @@ async fn main() -> Result<()> {
     let handle = spawn_tray_when_watcher_available(&tray).await?;
     let handle = Arc::new(Mutex::new(handle));
 
-    // Listen for StateChanged signals and update tray
     let handle_clone = Arc::clone(&handle);
     let session_clone = session.clone();
     tokio::spawn(async move {
-        if let Err(e) = listen_state_changes(handle_clone, &session_clone).await {
-            tracing::error!("State change listener error: {}", e);
+        if let Err(e) = follow_daemon(handle_clone, &session_clone).await {
+            tracing::error!("Daemon listener error: {}", e);
         }
     });
 
@@ -155,7 +152,7 @@ async fn spawn_tray_when_watcher_available(
     }
 }
 
-async fn listen_state_changes(
+async fn follow_daemon(
     handle: Arc<Mutex<ksni::Handle<tray_impl::IdleControlTray>>>,
     session: &SessionInfo,
 ) -> Result<()> {
@@ -165,42 +162,52 @@ async fn listen_state_changes(
         .await
         .context("Failed to connect to session D-Bus")?;
 
-    let match_rule = MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .path(object_path.clone())
-        .interface("com.logind.IdleControl")
-        .member("StateChanged")
-        .build()?;
+    let rules = [
+        MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .path(object_path.as_str())
+            .interface(CONTROL_NAME)
+            .member("StateChanged")
+            .build()?,
+        MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .path(object_path.as_str())
+            .interface("org.freedesktop.DBus.Properties")
+            .member("PropertiesChanged")
+            .arg(0, CONTROL_NAME)
+            .build()?,
+        MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .arg(0, CONTROL_NAME)
+            .build()?,
+    ];
+    let mut streams = Vec::new();
+    for rule in rules {
+        streams.push(MessageStream::for_match_rule(rule, &connection, None).await?);
+    }
+    let mut changes = select_all(streams);
 
-    let proxy = zbus::fdo::DBusProxy::new(&connection).await?;
-    proxy.add_match_rule(match_rule).await?;
+    tracing::info!("Following the daemon on {}", object_path);
 
-    let mut stream = zbus::MessageStream::from(&connection);
-
-    tracing::info!("Listening for StateChanged on {}", object_path);
-
-    while let Some(msg) = stream.next().await {
-        if let Ok(msg) = msg {
-            if let Some(path) = msg.header().path() {
-                if path.as_str() == object_path {
-                    if let Some(member) = msg.header().member() {
-                        if member.as_str() == "StateChanged" {
-                            if let Ok(enabled) = msg.body().deserialize::<bool>() {
-                                tracing::info!("State changed: {}", enabled);
-                                let h = handle.lock().await;
-                                h.update(|tray| {
-                                    tray.enabled = enabled;
-                                })
-                                .await;
-                            }
-                        }
-                    }
-                }
+    loop {
+        match dbus::observe_coverage(&connection, session).await {
+            Ok(coverage) => {
+                tracing::info!("Coverage: {}", coverage.as_str());
+                let h = handle.lock().await;
+                h.update(|tray| {
+                    tray.coverage = coverage;
+                })
+                .await;
             }
+            Err(e) => tracing::warn!("Failed to read the daemon state: {:#}", e),
+        }
+        if changes.next().await.is_none() {
+            return Ok(());
         }
     }
-
-    Ok(())
 }
 
 /// Listen for icon-theme gsettings changes and force tray icon re-resolution.
