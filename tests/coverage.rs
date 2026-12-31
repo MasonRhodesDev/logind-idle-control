@@ -19,6 +19,9 @@ const SESSION_PATH: &str = "/org/freedesktop/login1/session/t1";
 const SCREENSAVER: &str = "org.freedesktop.ScreenSaver";
 const DEADLINE: Duration = Duration::from_secs(20);
 const CLI: &str = env!("CARGO_BIN_EXE_logind-idle-control");
+const NOTE: &str = "Only the logind inhibitor is held. No org.freedesktop.ScreenSaver provider accepted the request, so idle daemons such as hypridle may still act.\n";
+const UNCHECKED: &str =
+    "Could not check the ScreenSaver inhibit. The running daemon may be older than this command.\n";
 
 async fn eventually<F, Fut>(what: &str, mut check: F)
 where
@@ -314,6 +317,15 @@ impl Rig {
         Provider { connection, ledger }
     }
 
+    async fn older_daemon(&self) -> Connection {
+        connection::Builder::address(self.address.as_str())
+            .serve_at(CONTROL_PATH, OlderControl)
+            .name(CONTROL)
+            .build()
+            .await
+            .expect("older daemon")
+    }
+
     async fn coverage(&self) -> String {
         let reply = self
             .observer
@@ -403,6 +415,28 @@ async fn record_signals(observer: &Connection, signals: Arc<Mutex<Signals>>) {
     });
 }
 
+struct OlderControl;
+
+#[interface(name = "com.logind.IdleControl")]
+impl OlderControl {
+    fn enable(&self) -> bool {
+        true
+    }
+
+    fn disable(&self) -> bool {
+        false
+    }
+
+    fn toggle(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn enabled(&self) -> bool {
+        true
+    }
+}
+
 struct Ran {
     stdout: String,
     stderr: String,
@@ -461,10 +495,20 @@ async fn a_missing_provider_gives_logind_only() {
     };
     let _daemon = rig.daemon().await;
 
-    rig.cli("enable").await;
-
+    let enabled = rig.cli("enable").await;
+    assert_eq!(enabled.stdout, format!("Idle inhibitor enabled\n{NOTE}"));
+    assert_eq!(enabled.stderr, "");
     assert_eq!(rig.coverage().await, "logind-only");
-    assert_eq!(rig.cli("status").await.stdout, "1\n");
+
+    let status = rig.cli("status").await;
+    assert_eq!(status.stdout, "1\n");
+    assert_eq!(status.stderr, NOTE);
+
+    let off = rig.cli("toggle").await;
+    assert_eq!(off.stdout, "Idle inhibitor toggled\n");
+    assert_eq!(off.stderr, "");
+    let on = rig.cli("toggle").await;
+    assert_eq!(on.stdout, format!("Idle inhibitor toggled\n{NOTE}"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -584,4 +628,22 @@ async fn a_restored_keep_awake_picks_up_a_provider_that_starts_later() {
     let _provider = rig.provider(Answer::Accept).await;
 
     rig.becomes("full").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_still_succeed_against_a_daemon_without_coverage() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    let _daemon = rig.older_daemon().await;
+
+    for (command, stdout) in [
+        ("enable", "Idle inhibitor enabled\n"),
+        ("toggle", "Idle inhibitor toggled\n"),
+        ("status", "1\n"),
+    ] {
+        let ran = rig.cli(command).await;
+        assert_eq!(ran.stdout, stdout);
+        assert_eq!(ran.stderr, UNCHECKED);
+    }
 }

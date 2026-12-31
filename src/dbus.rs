@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::sync::{watch, Mutex};
 use zbus::names::OwnedUniqueName;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
+use zbus::proxy::CacheProperties;
 use zbus::{interface, proxy, Connection};
 
 const SCREENSAVER_NAME: &str = "org.freedesktop.ScreenSaver";
@@ -173,6 +174,8 @@ pub enum Coverage {
 }
 
 impl Coverage {
+    pub const LOGIND_ONLY_NOTE: &'static str = "Only the logind inhibitor is held. No org.freedesktop.ScreenSaver provider accepted the request, so idle daemons such as hypridle may still act.";
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Inactive => "inactive",
@@ -299,6 +302,35 @@ trait IdleControl {
 
     #[zbus(property)]
     fn enabled(&self) -> zbus::Result<bool>;
+
+    #[zbus(property)]
+    fn coverage(&self) -> zbus::Result<String>;
+}
+
+async fn control_proxy<'a>(
+    connection: &Connection,
+    session: &SessionInfo,
+) -> Result<IdleControlProxy<'a>> {
+    IdleControlProxy::builder(connection)
+        .path(get_object_path_for_session(session))
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .context("Idle control daemon is not running")
+}
+
+pub async fn query_coverage() -> Result<Coverage> {
+    let session = crate::session::get_current_session().await?;
+    let connection = Connection::session()
+        .await
+        .context("Failed to connect to session D-Bus")?;
+    ensure_name_owner(&connection).await?;
+    control_proxy(&connection, &session)
+        .await?
+        .coverage()
+        .await
+        .context("Failed to query idle inhibitor coverage")?
+        .parse()
 }
 
 struct ControlService {
@@ -452,18 +484,13 @@ pub async fn query_enabled() -> Result<bool> {
 
 async fn request(command: &str) -> Result<bool> {
     let session = crate::session::get_current_session().await?;
-    let object_path = get_object_path_for_session(&session);
     let connection = Connection::session()
         .await
         .context("Failed to connect to session D-Bus")?;
 
     ensure_name_owner(&connection).await?;
 
-    let proxy = IdleControlProxy::builder(&connection)
-        .path(object_path.as_str())
-        .build()
-        .await
-        .context("Idle control daemon is not running")?;
+    let proxy = control_proxy(&connection, &session).await?;
 
     match command {
         "Enable" => proxy
