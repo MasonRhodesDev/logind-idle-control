@@ -92,6 +92,38 @@ sudo dnf copr enable solaris765/logind-idle-control
 sudo dnf install logind-idle-control
 ```
 
+### Nix
+
+The flake supports `x86_64-linux` and `aarch64-linux`. Build it, or install it into your profile:
+
+```bash
+nix build github:MasonRhodesDev/logind-idle-control
+nix profile install github:MasonRhodesDev/logind-idle-control
+```
+
+To use it from your own flake, add the input:
+
+```nix
+inputs.logind-idle-control.url = "github:MasonRhodesDev/logind-idle-control";
+```
+
+Then use `inputs.logind-idle-control.packages.${system}.default`, or add
+`inputs.logind-idle-control.overlays.default` to `nixpkgs.overlays` and use
+`pkgs.logind-idle-control`.
+
+On NixOS, also add the package to `systemd.packages`:
+
+```nix
+environment.systemPackages = [ pkgs.logind-idle-control ];
+systemd.packages = [ pkgs.logind-idle-control ];
+```
+
+The second line makes the user units available to systemd. Enable them as described in
+[After installing](#after-installing).
+
+In a checkout, `nix develop` opens a shell with the Rust toolchain, and `nix flake check` builds
+the package and runs the tests.
+
 ### From source (dev fallback)
 
 ```bash
