@@ -176,6 +176,8 @@ pub enum Coverage {
 impl Coverage {
     pub const LOGIND_ONLY_NOTE: &'static str = "Only the logind inhibitor is held. No org.freedesktop.ScreenSaver provider accepted the request, so idle daemons such as hypridle may still act.";
 
+    pub const LOGIND_ONLY_SUMMARY: &'static str = "Only the logind inhibitor is held";
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Inactive => "inactive",
@@ -510,6 +512,27 @@ async fn request(command: &str) -> Result<bool> {
             .await
             .context("Failed to query idle inhibitor status"),
         _ => bail!("Unknown control command"),
+    }
+}
+
+pub async fn observe_coverage(connection: &Connection, session: &SessionInfo) -> Result<Coverage> {
+    if !name_is_owned(connection).await? {
+        return Ok(Coverage::Inactive);
+    }
+    let daemon = control_proxy(connection, session).await?;
+    match daemon.coverage().await {
+        Ok(wire) => wire.parse(),
+        Err(_) => {
+            let enabled = daemon
+                .enabled()
+                .await
+                .context("Failed to query idle inhibitor status")?;
+            Ok(if enabled {
+                Coverage::Full
+            } else {
+                Coverage::Inactive
+            })
+        }
     }
 }
 

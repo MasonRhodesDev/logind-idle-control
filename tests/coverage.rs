@@ -437,6 +437,235 @@ impl OlderControl {
     }
 }
 
+#[cfg(feature = "tray")]
+mod tray {
+    use super::*;
+
+    use std::collections::HashMap;
+
+    const TRAY: &str = env!("CARGO_BIN_EXE_logind-idle-control-tray");
+
+    struct StubWatcher(Arc<Mutex<Option<String>>>);
+
+    #[interface(name = "org.kde.StatusNotifierWatcher")]
+    impl StubWatcher {
+        fn register_status_notifier_item(
+            &self,
+            #[zbus(header)] header: Header<'_>,
+            _service: String,
+        ) {
+            *self.0.lock().unwrap() = header.sender().map(ToString::to_string);
+        }
+
+        #[zbus(property)]
+        fn is_status_notifier_host_registered(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Shown {
+        icon: String,
+        title: String,
+        description: String,
+        menu: Vec<(String, bool)>,
+    }
+
+    fn shown(icon: &str, title: &str, description: &str, menu: &[(&str, bool)]) -> Shown {
+        Shown {
+            icon: format!("caffeine-cup-{icon}-symbolic"),
+            title: title.into(),
+            description: description.into(),
+            menu: menu
+                .iter()
+                .map(|(label, enabled)| (label.to_string(), *enabled))
+                .collect(),
+        }
+    }
+
+    fn disabled() -> Shown {
+        shown(
+            "empty",
+            "Idle inhibitor: disabled",
+            "System can go idle normally",
+            &[("Enable Idle Inhibitor", true)],
+        )
+    }
+
+    fn full() -> Shown {
+        shown(
+            "full",
+            "Idle inhibitor: ENABLED",
+            "System will not go idle",
+            &[("Disable Idle Inhibitor", true)],
+        )
+    }
+
+    fn half() -> Shown {
+        shown(
+            "full",
+            "Idle inhibitor: ENABLED (logind only)",
+            NOTE.trim_end(),
+            &[
+                ("Only the logind inhibitor is held", false),
+                ("Disable Idle Inhibitor", true),
+            ],
+        )
+    }
+
+    type Node = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
+    type ToolTip = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
+
+    struct Tray {
+        observer: Connection,
+        item: String,
+        _process: Process,
+        _watcher: Connection,
+    }
+
+    impl Tray {
+        async fn start(rig: &Rig) -> Self {
+            let item = Arc::new(Mutex::new(None));
+            let watcher = connection::Builder::address(rig.address.as_str())
+                .serve_at("/StatusNotifierWatcher", StubWatcher(Arc::clone(&item)))
+                .name("org.kde.StatusNotifierWatcher")
+                .build()
+                .await
+                .expect("stub watcher");
+            let process = rig.spawn(TRAY, &[]);
+            eventually("the tray to register", || async {
+                item.lock().unwrap().is_some()
+            })
+            .await;
+            let item = item.lock().unwrap().clone().unwrap();
+            Self {
+                observer: rig.observer.clone(),
+                item,
+                _process: process,
+                _watcher: watcher,
+            }
+        }
+
+        async fn property(&self, name: &str) -> OwnedVariant {
+            self.observer
+                .call_method(
+                    Some(self.item.as_str()),
+                    "/StatusNotifierItem",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.kde.StatusNotifierItem", name),
+                )
+                .await
+                .expect("tray property")
+                .body()
+                .deserialize()
+                .unwrap()
+        }
+
+        async fn menu(&self) -> Vec<(String, bool)> {
+            let reply = self
+                .observer
+                .call_method(
+                    Some(self.item.as_str()),
+                    "/MenuBar",
+                    Some("com.canonical.dbusmenu"),
+                    "GetLayout",
+                    &(0i32, -1i32, Vec::<String>::new()),
+                )
+                .await
+                .expect("tray menu");
+            let (_, (_, _, children)): (u32, Node) = reply.body().deserialize().unwrap();
+            children
+                .into_iter()
+                .map(|child| {
+                    let (_, mut properties, _) = Node::try_from(child).expect("menu node");
+                    let label = properties.remove("label").expect("label");
+                    let enabled = properties
+                        .remove("enabled")
+                        .is_none_or(|value| bool::try_from(value).unwrap());
+                    (String::try_from(label).unwrap(), enabled)
+                })
+                .collect()
+        }
+
+        async fn shown(&self) -> Shown {
+            let (_, _, title, description) =
+                ToolTip::try_from(self.property("ToolTip").await).expect("tooltip");
+            Shown {
+                icon: self.property("IconName").await.try_into().unwrap(),
+                title,
+                description,
+                menu: self.menu().await,
+            }
+        }
+
+        async fn shows(&self, expected: Shown) {
+            let deadline = Instant::now() + DEADLINE;
+            loop {
+                let now = self.shown().await;
+                if now == expected {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "tray shows {now:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tray_follows_coverage_and_the_daemon_coming_and_going() {
+        let Some(rig) = Rig::start().await else {
+            return;
+        };
+        let tray = Tray::start(&rig).await;
+        tray.shows(disabled()).await;
+
+        std::fs::write(rig.dir.0.join("run/logind-idle-control.state"), "1").expect("state file");
+        let daemon = rig.daemon().await;
+        tray.shows(half()).await;
+
+        let provider = rig.provider(Answer::Accept).await;
+        tray.shows(full()).await;
+
+        provider.connection.close().await.expect("provider exit");
+        tray.shows(half()).await;
+
+        rig.cli("disable").await;
+        tray.shows(disabled()).await;
+
+        rig.cli("enable").await;
+        tray.shows(half()).await;
+
+        drop(daemon);
+        tray.shows(disabled()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tray_started_after_the_daemon_reads_the_current_coverage() {
+        let Some(rig) = Rig::start().await else {
+            return;
+        };
+        let _daemon = rig.daemon().await;
+        rig.cli("enable").await;
+
+        let tray = Tray::start(&rig).await;
+
+        tray.shows(half()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tray_shows_an_older_daemon_as_plain_enabled() {
+        let Some(rig) = Rig::start().await else {
+            return;
+        };
+        let _daemon = rig.older_daemon().await;
+
+        let tray = Tray::start(&rig).await;
+
+        tray.shows(full()).await;
+    }
+}
+
 struct Ran {
     stdout: String,
     stderr: String,

@@ -1,11 +1,11 @@
 use ksni::menu::StandardItem;
 use ksni::{MenuItem, OfflineReason, Tray};
 
-use logind_idle_control::dbus;
+use logind_idle_control::dbus::{self, Coverage};
 
 #[derive(Clone)]
 pub struct IdleControlTray {
-    pub enabled: bool,
+    pub coverage: Coverage,
     pub session_id: String,
     /// When true, icon_name returns a dummy value to force ksni to emit NewIcon.
     /// Set true, call update, then set false and call update again.
@@ -23,10 +23,9 @@ impl Tray for IdleControlTray {
             // without showing a missing-icon placeholder during the transition
             return "content-loading-symbolic".into();
         }
-        if self.enabled {
-            "caffeine-cup-full-symbolic".into()
-        } else {
-            "caffeine-cup-empty-symbolic".into()
+        match self.coverage {
+            Coverage::Inactive => "caffeine-cup-empty-symbolic".into(),
+            Coverage::LogindOnly | Coverage::Full => "caffeine-cup-full-symbolic".into(),
         }
     }
 
@@ -35,17 +34,17 @@ impl Tray for IdleControlTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
+        let (title, description) = match self.coverage {
+            Coverage::Inactive => ("Idle inhibitor: disabled", "System can go idle normally"),
+            Coverage::LogindOnly => (
+                "Idle inhibitor: ENABLED (logind only)",
+                Coverage::LOGIND_ONLY_NOTE,
+            ),
+            Coverage::Full => ("Idle inhibitor: ENABLED", "System will not go idle"),
+        };
         ksni::ToolTip {
-            title: if self.enabled {
-                "Idle inhibitor: ENABLED".into()
-            } else {
-                "Idle inhibitor: disabled".into()
-            },
-            description: if self.enabled {
-                "System will not go idle".into()
-            } else {
-                "System can go idle normally".into()
-            },
+            title: title.into(),
+            description: description.into(),
             ..Default::default()
         }
     }
@@ -59,11 +58,18 @@ impl Tray for IdleControlTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![StandardItem {
-            label: if self.enabled {
-                "Disable Idle Inhibitor".into()
-            } else {
-                "Enable Idle Inhibitor".into()
+        let half_state = (self.coverage == Coverage::LogindOnly).then(|| {
+            StandardItem {
+                label: Coverage::LOGIND_ONLY_SUMMARY.into(),
+                enabled: false,
+                ..Default::default()
+            }
+            .into()
+        });
+        let toggle = StandardItem {
+            label: match self.coverage {
+                Coverage::Inactive => "Enable Idle Inhibitor".into(),
+                Coverage::LogindOnly | Coverage::Full => "Disable Idle Inhibitor".into(),
             },
             activate: Box::new(|_| {
                 tokio::spawn(async {
@@ -74,7 +80,8 @@ impl Tray for IdleControlTray {
             }),
             ..Default::default()
         }
-        .into()]
+        .into();
+        half_state.into_iter().chain([toggle]).collect()
     }
 
     fn watcher_offline(&self, _reason: OfflineReason) -> bool {
