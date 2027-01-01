@@ -7,7 +7,7 @@
 %bcond_without check
 
 Name:           logind-idle-control
-Version:        0.2.6
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Per-session idle inhibitor control for systemd-logind
 License:        MIT
@@ -84,6 +84,16 @@ dbus-run-session -- %{shrink:%{cargo_test -f tray}}
 %{_datadir}/icons/hicolor/scalable/status/caffeine-cup-empty-symbolic.svg
 
 %changelog
+* Thu Dec 31 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.3.0-1
+- Show when keep-awake holds only the logind inhibitor, in the commands, the
+  tray and a new Coverage property on D-Bus. Idle daemons such as hypridle
+  may still act in that state.
+- Follow the ScreenSaver provider while the daemon runs, so one that starts
+  later is picked up.
+- Use the session that a command runs in when XDG_SESSION_ID is unset, and
+  the best desktop session when it runs in a text session.
+- Update the D-Bus libraries to versions that close RUSTSEC-2026-0752.
+
 * Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 0.2.6-1
 - Update the D-Bus libraries to versions that close two security holes
   (RUSTSEC-2026-0740 and RUSTSEC-2026-0741). Nothing changes in how the
