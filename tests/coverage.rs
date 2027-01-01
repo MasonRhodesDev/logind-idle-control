@@ -82,6 +82,7 @@ struct StubManager(Arc<Mutex<Held>>);
 
 #[interface(name = "org.freedesktop.login1.Manager")]
 impl StubManager {
+    #[zbus(name = "GetSessionByPID")]
     fn get_session_by_pid(&self, _pid: u32) -> OwnedObjectPath {
         OwnedObjectPath::try_from(SESSION_PATH).unwrap()
     }
