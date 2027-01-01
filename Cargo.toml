@@ -26,7 +26,7 @@ toml = "0.8"
 clap = { version = "4.5", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-nix = { version = "0.29", features = ["signal"] }
+nix = { version = "0.29", features = ["signal", "user"] }
 xdg-paths = "0.2.0"
 logind-session = "0.3.1"
 
