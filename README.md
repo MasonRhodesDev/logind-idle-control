@@ -318,7 +318,7 @@ flowchart TD
 TTY1 (Session 2):
   systemd graphical-session.target
   → Starts logind-idle-control daemon instance 1
-  → Detects session 2 via GetSessionByPID()
+  → Detects session 2
   → Creates D-Bus path: /com/logind/IdleControl/session_2
   → State file: .../session-2.state
   → Listens: /org/freedesktop/login1/session/_32
@@ -326,7 +326,7 @@ TTY1 (Session 2):
 TTY2 (Session 3):
   systemd graphical-session.target
   → Starts logind-idle-control daemon instance 2
-  → Detects session 3 via GetSessionByPID()
+  → Detects session 3
   → Creates D-Bus path: /com/logind/IdleControl/session_3
   → State file: .../session-3.state
   → Listens: /org/freedesktop/login1/session/_33
@@ -337,9 +337,13 @@ Both instances run independently on the same session D-Bus.
 ## How It Works
 
 ### Session Detection
-1. Daemon calls `org.freedesktop.login1.Manager.GetSessionByPID()`
-2. Verifies session type is `x11` or `wayland` (rejects TTY/SSH)
-3. Uses session ID for all paths
+The daemon, the tray, and the commands find their session in the same way:
+
+1. If `XDG_SESSION_ID` names a session that logind knows, they use that session. A text session, such as TTY or SSH, is refused.
+2. Otherwise they use the session they run in, if it is graphical.
+3. Otherwise they use your best graphical session, active before online.
+
+An SSH login normally sets `XDG_SESSION_ID` to its own text session. To control the desktop from there, run `env -u XDG_SESSION_ID logind-idle-control status`.
 
 ### Native systemd-logind
 1. Daemon calls `org.freedesktop.login1.Manager.Inhibit("idle", ...)`

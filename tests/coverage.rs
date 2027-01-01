@@ -15,7 +15,10 @@ use zbus::{
 
 const CONTROL: &str = "com.logind.IdleControl";
 const CONTROL_PATH: &str = "/com/logind/IdleControl/session_t1";
-const SESSION_PATH: &str = "/org/freedesktop/login1/session/t1";
+const DESKTOP: FakeSession = FakeSession::new("t1", "wayland", "active");
+const OTHER_DESKTOP: FakeSession = FakeSession::new("t2", "wayland", "online");
+const TEXT_LOGIN: FakeSession = FakeSession::new("t3", "tty", "active");
+const ANOTHER_USERS_DESKTOP: FakeSession = FakeSession::new("t4", "wayland", "active");
 const SCREENSAVER: &str = "org.freedesktop.ScreenSaver";
 const DEADLINE: Duration = Duration::from_secs(20);
 const CLI: &str = env!("CARGO_BIN_EXE_logind-idle-control");
@@ -78,35 +81,95 @@ impl Held {
     }
 }
 
-struct StubManager(Arc<Mutex<Held>>);
+#[derive(Clone, Copy)]
+struct FakeSession {
+    id: &'static str,
+    session_type: &'static str,
+    state: &'static str,
+}
+
+impl FakeSession {
+    const fn new(id: &'static str, session_type: &'static str, state: &'static str) -> Self {
+        Self {
+            id,
+            session_type,
+            state,
+        }
+    }
+
+    fn path(&self) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(format!("/org/freedesktop/login1/session/{}", self.id)).unwrap()
+    }
+}
+
+struct StubManager {
+    held: Arc<Mutex<Held>>,
+    caller: Arc<Mutex<FakeSession>>,
+}
 
 #[interface(name = "org.freedesktop.login1.Manager")]
 impl StubManager {
     #[zbus(name = "GetSessionByPID")]
     fn get_session_by_pid(&self, _pid: u32) -> OwnedObjectPath {
-        OwnedObjectPath::try_from(SESSION_PATH).unwrap()
+        self.caller.lock().unwrap().path()
+    }
+
+    fn get_session(&self, id: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+        [DESKTOP, OTHER_DESKTOP, TEXT_LOGIN]
+            .iter()
+            .find(|session| session.id == id)
+            .map(FakeSession::path)
+            .ok_or_else(|| zbus::fdo::Error::Failed("no such session".into()))
+    }
+
+    fn list_sessions(&self) -> Vec<(String, u32, String, String, OwnedObjectPath)> {
+        let uid = nix::unistd::getuid().as_raw();
+        [
+            (ANOTHER_USERS_DESKTOP, uid + 1),
+            (TEXT_LOGIN, uid),
+            (OTHER_DESKTOP, uid),
+            (DESKTOP, uid),
+        ]
+        .map(|(session, owner)| {
+            (
+                session.id.into(),
+                owner,
+                "user".into(),
+                "".into(),
+                session.path(),
+            )
+        })
+        .into()
     }
 
     fn inhibit(&self, _what: &str, _who: &str, _why: &str, _mode: &str) -> OwnedFd {
         let (held, peer) = UnixStream::pair().expect("socket pair");
         peer.set_nonblocking(true).expect("nonblocking");
-        self.0.lock().unwrap().0.push(peer);
+        self.held.lock().unwrap().0.push(peer);
         std::os::fd::OwnedFd::from(held).into()
     }
 }
 
-struct StubSession;
-
 #[interface(name = "org.freedesktop.login1.Session")]
-impl StubSession {
-    #[zbus(property)]
-    fn id(&self) -> String {
-        "t1".into()
+impl FakeSession {
+    #[zbus(property, name = "Id")]
+    fn session_id(&self) -> String {
+        self.id.into()
     }
 
     #[zbus(property, name = "Type")]
-    fn session_type(&self) -> String {
-        "wayland".into()
+    fn kind(&self) -> String {
+        self.session_type.into()
+    }
+
+    #[zbus(property, name = "State")]
+    fn current_state(&self) -> String {
+        self.state.into()
+    }
+
+    #[zbus(property)]
+    fn class(&self) -> String {
+        "user".into()
     }
 }
 
@@ -180,6 +243,7 @@ struct Rig {
     observer: Connection,
     signals: Arc<Mutex<Signals>>,
     held: Arc<Mutex<Held>>,
+    caller: Arc<Mutex<FakeSession>>,
     _logind: Connection,
     _bus: Process,
     dir: TempDir,
@@ -229,10 +293,18 @@ impl Rig {
         assert!(address.starts_with("unix:"), "bus did not start");
 
         let held = Arc::new(Mutex::new(Held::default()));
+        let caller = Arc::new(Mutex::new(DESKTOP));
+        let manager = StubManager {
+            held: Arc::clone(&held),
+            caller: Arc::clone(&caller),
+        };
         let logind = connection::Builder::address(address.as_str())
             .name("org.freedesktop.login1")
-            .serve_at("/org/freedesktop/login1", StubManager(Arc::clone(&held)))
-            .serve_at(SESSION_PATH, StubSession)
+            .serve_at("/org/freedesktop/login1", manager)
+            .serve_at(DESKTOP.path(), DESKTOP)
+            .serve_at(OTHER_DESKTOP.path(), OTHER_DESKTOP)
+            .serve_at(TEXT_LOGIN.path(), TEXT_LOGIN)
+            .serve_at(ANOTHER_USERS_DESKTOP.path(), ANOTHER_USERS_DESKTOP)
             .build()
             .await
             .expect("stub logind");
@@ -246,6 +318,7 @@ impl Rig {
             observer,
             signals,
             held,
+            caller,
             _logind: logind,
             _bus: bus,
             dir,
@@ -291,13 +364,30 @@ impl Rig {
             .unwrap()
     }
 
+    fn callers_are_in(&self, session: FakeSession) {
+        *self.caller.lock().unwrap() = session;
+    }
+
     async fn cli(&self, arg: &str) -> Ran {
-        let mut command = tokio::process::Command::from(self.command(CLI));
-        let output = tokio::time::timeout(DEADLINE, command.arg(arg).kill_on_drop(true).output())
+        Ran::from(self.output(self.command(CLI), arg).await)
+    }
+
+    async fn cli_naming(&self, session: FakeSession, arg: &str) -> Ran {
+        Ran::from(self.output(self.naming(session), arg).await)
+    }
+
+    fn naming(&self, session: FakeSession) -> Command {
+        let mut command = self.command(CLI);
+        command.env("XDG_SESSION_ID", session.id);
+        command
+    }
+
+    async fn output(&self, command: Command, arg: &str) -> Output {
+        let mut command = tokio::process::Command::from(command);
+        tokio::time::timeout(DEADLINE, command.arg(arg).kill_on_drop(true).output())
             .await
             .expect("the command must not hang")
-            .expect("run");
-        Ran::from(output)
+            .expect("run")
     }
 
     async fn provider(&self, answer: Answer) -> Provider {
@@ -876,4 +966,67 @@ async fn commands_still_succeed_against_a_daemon_without_coverage() {
         assert_eq!(ran.stdout, stdout);
         assert_eq!(ran.stderr, UNCHECKED);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_from_a_text_login_reach_the_desktop_daemon() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    let _provider = rig.provider(Answer::Accept).await;
+    let _daemon = rig.daemon().await;
+    rig.callers_are_in(TEXT_LOGIN);
+
+    rig.cli("enable").await;
+    assert_eq!(rig.cli("status").await.stdout, "1\n");
+    rig.cli("toggle").await;
+    assert_eq!(rig.cli("status").await.stdout, "0\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_from_a_text_login_can_name_the_desktop_session() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    let _provider = rig.provider(Answer::Accept).await;
+    let _daemon = rig.daemon().await;
+    rig.callers_are_in(TEXT_LOGIN);
+
+    rig.cli_naming(DESKTOP, "enable").await;
+    assert_eq!(rig.cli_naming(DESKTOP, "status").await.stdout, "1\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn naming_a_text_session_is_refused() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    let _daemon = rig.daemon().await;
+
+    let output = rig.output(rig.naming(TEXT_LOGIN), "status").await;
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("not a graphical session"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_serves_and_stores_the_session_it_is_told() {
+    let Some(rig) = Rig::start().await else {
+        return;
+    };
+    rig.callers_are_in(OTHER_DESKTOP);
+    let _daemon = Process(
+        rig.naming(DESKTOP)
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn"),
+    );
+    eventually("the daemon to own its name", || rig.owned(CONTROL)).await;
+
+    assert_eq!(rig.coverage().await, "inactive");
+    let state = rig.dir.0.join("run/logind-idle-control-session-t1.state");
+    assert!(state.exists());
 }
